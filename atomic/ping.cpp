@@ -1,87 +1,140 @@
-#include <iostream>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <thread>
-#include "ipc_common.h"
-#include <vector>   
-#include <numeric>  
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <new>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ipc_common.h"
+
 inline uint64_t now_ns() {
-    return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 
-int main() {
-    std :: cout << "ping" << std :: endl; 
-    unlink(MMAP_FILE_PATH); 
-    int fd = open(MMAP_FILE_PATH, O_CREAT | O_RDWR , 0666);
+int main(int argc, char* argv[]) {
+    uint64_t count = DEFAULT_ATOMIC_COUNT;
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [count]" << std::endl;
+        return 1;
+    }
+    if (argc == 2 && !parse_positive_uint64(argv[1], count)) {
+        std::cerr << "Invalid count: " << argv[1] << std::endl;
+        return 1;
+    }
+
+    std::string tmp_path = std::string(MMAP_FILE_PATH) + ".tmp." + std::to_string(getpid());
+    unlink(tmp_path.c_str());
+
+    int fd = open(tmp_path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd == -1) {
-        perror("open failed. Is the producer (ping) running?");
+        perror("open failed");
         return 1;
     }
     if (ftruncate(fd, sizeof(SharedMemory)) == -1) {
         perror("ping: ftruncate failed");
+        close(fd);
+        unlink(tmp_path.c_str());
         return 1;
     }
 
-    void* ptr = mmap(0, sizeof(SharedMemory), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* ptr = mmap(nullptr, sizeof(SharedMemory), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) {
         perror("mmap failed");
+        close(fd);
+        unlink(tmp_path.c_str());
         return 1;
     }
-    SharedMemory* shm = static_cast<SharedMemory*>(ptr);
 
+    SharedMemory* shm = new (ptr) SharedMemory();
+    shm->producer_pid.store(static_cast<int32_t>(getpid()), std::memory_order_relaxed);
+    shm->consumer_ready.store(false, std::memory_order_relaxed);
+    shm->target_count = count;
+    shm->ping_to_pong.ready.store(false, std::memory_order_relaxed);
+    shm->pong_to_ping.ready.store(false, std::memory_order_relaxed);
+    // Write magic last with release semantics before publishing the file
+    shm->initialized.store(ATOMIC_MAGIC, std::memory_order_release);
 
-    shm->ping_to_pong.ready.store(false);
-    shm->pong_to_ping.ready.store(false);
+    if (std::rename(tmp_path.c_str(), MMAP_FILE_PATH) != 0) {
+        perror("rename failed");
+        munmap(ptr, sizeof(SharedMemory));
+        close(fd);
+        unlink(tmp_path.c_str());
+        return 1;
+    }
 
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(STARTUP_TIMEOUT_MS);
+    while (!shm->consumer_ready.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "Ping timed out waiting for pong" << std::endl;
+            munmap(ptr, sizeof(SharedMemory));
+            close(fd);
+            unlink(MMAP_FILE_PATH);
+            return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
-    std :: cout << "_____________________________________________________________" << std :: endl;
-    std::cout << "PING benchmark started. Run PONG in another terminal..." << std::endl;
-    std::cout << "Waiting 5 seconds for PONG to start..." << std::endl;
-    std :: cout << "_____________________________________________________________" << std :: endl;
-    std::this_thread::sleep_for(std::chrono::seconds(5));
+    std::vector<int64_t> latencies;
+    latencies.reserve(static_cast<size_t>(count));
 
-
-    const long long  N_ITERATIONS = 1'000'000; 
-
-    std::vector<long> latencies;
-    latencies.reserve(N_ITERATIONS);
-
-    for (int i = 0; i < N_ITERATIONS; ++i) {
+    for (uint64_t i = 0; i < count; ++i) {
+        // Wait until outgoing slot is cleared by pong (acquire) before writing
+        while (shm->ping_to_pong.ready.load(std::memory_order_acquire)) {
+            // Busy-wait
+        }
         uint64_t time_start = now_ns();
+        shm->ping_to_pong.msg.seq = i;
         shm->ping_to_pong.msg.timestamp = time_start;
         shm->ping_to_pong.ready.store(true, std::memory_order_release);
+
+        // Wait until pong publishes the reply (acquire)
         while (!shm->pong_to_ping.ready.load(std::memory_order_acquire)) {
             // Busy-wait
         }
+        Message reply = shm->pong_to_ping.msg;
+        // Clear incoming ready with release only after reading the message
+        shm->pong_to_ping.ready.store(false, std::memory_order_release);
         uint64_t time_end = now_ns();
-        long round_trip_ns = time_end - time_start;
-        latencies.push_back(round_trip_ns);
-        shm->pong_to_ping.ready.store(false, std::memory_order_relaxed);    
+
+        if (reply.seq != i) {
+            std::cerr << "Ping sequence mismatch: expected " << i << ", got " << reply.seq
+                      << std::endl;
+            munmap(ptr, sizeof(SharedMemory));
+            close(fd);
+            unlink(MMAP_FILE_PATH);
+            return 1;
+        }
+
+        latencies.push_back(static_cast<int64_t>(time_end - time_start));
     }
+
     std::sort(latencies.begin(), latencies.end());
 
-    long sum = std::accumulate(latencies.begin(), latencies.end(), 0L);
-    long avg = sum / latencies.size();
-    long min = latencies[0];
-    long max = latencies.back();
-    long p50 = latencies[latencies.size() / 2]; // Median
-    long p99 = latencies[static_cast<int>(latencies.size() * 0.99)];
-    long p999 = latencies[static_cast<int>(latencies.size() * 0.999)];
+    size_t n = latencies.size();
+    int64_t sum = std::accumulate(latencies.begin(), latencies.end(), int64_t{0});
+    int64_t avg = sum / static_cast<int64_t>(n);
+    int64_t min_ns = latencies[0];
+    int64_t max_ns = latencies.back();
+    int64_t p50 = latencies[(n - 1) * 50 / 100];
+    int64_t p99 = latencies[(n - 1) * 99 / 100];
+    int64_t p999 = latencies[(n - 1) * 999 / 1000];
 
-    std::cout << "--- Lock-Free IPC Benchmark (1M iterations) ---" << std::endl;
+    std::cout << "--- Lock-Free IPC Benchmark (" << count << " iterations) ---" << std::endl;
     std::cout << "Avg RTT: " << avg << " ns" << std::endl;
-    std::cout << "Min RTT: " << min << " ns" << std::endl;
+    std::cout << "Min RTT: " << min_ns << " ns" << std::endl;
     std::cout << "p50 RTT: " << p50 << " ns (Median)" << std::endl;
     std::cout << "p99 RTT: " << p99 << " ns" << std::endl;
     std::cout << "p999 RTT: " << p999 << " ns" << std::endl;
-    std::cout << "Max RTT: " << max << " ns" << std::endl;
+    std::cout << "Max RTT: " << max_ns << " ns" << std::endl;
 
     munmap(ptr, sizeof(SharedMemory));
     close(fd);
     unlink(MMAP_FILE_PATH);
-
-    return 0; 
+    return 0;
 }
