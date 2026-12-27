@@ -1,45 +1,87 @@
+#include <cstring>
 #include <iostream>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <thread>
+
 #include "ipc_common.h"
 
-int main(){
+int main(int argc, char* argv[]) {
+    bool has_count = false;
+    uint64_t arg_count = 0;
 
-    int fd = open(MMAP_FILE_PATH ,  O_RDWR , 0666); 
-    if(fd == -1){
-        perror("open failed. Is the producer (ping) running?");    
-        return 1; 
-    }
-
-
-    void* ptr = mmap(0, sizeof(SharedMemory), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) {
-        perror("mmap failed");
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [count]" << std::endl;
         return 1;
     }
-    SharedMemory* shm = static_cast<SharedMemory*>(ptr);
-
-
-    std::cout << "______________________________________" << std::endl; 
-    std::cout << "PONG server started. Waiting for pings..." << std::endl; 
-    std::cout << "______________________________________" << std::endl;
-
-
-    while (true)
-    {
-        while (!shm->ping_to_pong.ready.load(std::memory_order_acquire)) {
-            // This is a busy-wait
-            // 100% CPU burn 
+    if (argc == 2) {
+        if (!parse_positive_uint64(argv[1], arg_count)) {
+            std::cerr << "Invalid count: " << argv[1] << std::endl;
+            return 1;
         }
-        shm->pong_to_ping.msg = shm->ping_to_pong.msg;
-        shm->pong_to_ping.ready.store(true, std::memory_order_release);
-        shm->ping_to_pong.ready.store(false, std::memory_order_relaxed);
+        has_count = true;
     }
-    
-    munmap(ptr, sizeof(SharedMemory));
-    close(fd);
 
-    return 0 ;
+    int fd = -1;
+    SharedMemory* shm = nullptr;
+    uint64_t producer_count = 0;
+    AttachResult attach = wait_for_producer(
+        MMAP_FILE_PATH,
+        STARTUP_TIMEOUT_MS,
+        has_count,
+        arg_count,
+        fd,
+        shm,
+        producer_count);
+    if (attach == AttachResult::CountMismatch) {
+        std::cerr << "Count mismatch: pong expected " << arg_count
+                  << ", ping configured " << producer_count << std::endl;
+        return 1;
+    }
+    if (attach != AttachResult::Ok) {
+        std::cerr << "Pong failed waiting for ping (" << MMAP_FILE_PATH
+                  << "): " << std::strerror(errno) << std::endl;
+        return 1;
+    }
+
+    uint64_t count = has_count ? arg_count : producer_count;
+
+    for (uint64_t i = 0; i < count; ++i) {
+        // Wait until incoming ping is published (acquire)
+        while (!shm->ping_to_pong.ready.load(std::memory_order_acquire)) {
+            if (shm->error.load(std::memory_order_acquire)) {
+                std::cerr << "Pong aborting: ping reported error" << std::endl;
+                munmap(shm, sizeof(SharedMemory));
+                close(fd);
+                return 1;
+            }
+        }
+        Message incoming = shm->ping_to_pong.msg;
+        // Clear incoming ready with release only after reading the message
+        shm->ping_to_pong.ready.store(false, std::memory_order_release);
+
+        if (incoming.seq != i) {
+            std::cerr << "Pong sequence mismatch: expected " << i << ", got " << incoming.seq
+                      << std::endl;
+            shm->error.store(true, std::memory_order_release);
+            munmap(shm, sizeof(SharedMemory));
+            close(fd);
+            return 1;
+        }
+
+        // Wait until outgoing slot is cleared by ping (acquire) before writing
+        while (shm->pong_to_ping.ready.load(std::memory_order_acquire)) {
+            if (shm->error.load(std::memory_order_acquire)) {
+                std::cerr << "Pong aborting: ping reported error" << std::endl;
+                munmap(shm, sizeof(SharedMemory));
+                close(fd);
+                return 1;
+            }
+        }
+        shm->pong_to_ping.msg = incoming;
+        shm->pong_to_ping.ready.store(true, std::memory_order_release);
+    }
+
+    std::cout << "Pong completed " << count << " round trips" << std::endl;
+
+    munmap(shm, sizeof(SharedMemory));
+    close(fd);
+    return 0;
 }

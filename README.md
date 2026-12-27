@@ -1,96 +1,101 @@
 # Low-Latency C++ Inter-Process Communication (IPC)
 
-This project explores, implements, and benchmarks four different methods for Inter-Process Communication (IPC) on a single machine. The goal is to demonstrate the progressive journey from a simple, "naive" implementation to a highly-optimized, lock-free ring buffer.
+## What it is
 
-The project proves that by understanding low-level OS and CPU architecture, we can achieve massive performance gains, moving from **millisecond-level latency** down to **nanoseconds**, and from low throughput to **over 26 million messages per second**.
+This repository implements and benchmarks four single-machine inter-process communication (IPC) methods in C++, each communicating through a file-backed `mmap` shared-memory region. It progresses from a sleep-polled flag baseline, to a process-shared POSIX mutex and condition variables, to a lock-free atomic ping-pong slot pair, to a single-producer single-consumer (SPSC) lock-free ring buffer. All four pairs share a file-publication startup handshake, check sequence numbers at runtime, and are covered by Python standard-library test and benchmark scripts.
 
----
+## How it works
 
-## 🎯 Core Concepts Demonstrated
+All four producers create a temporary file with a process ID suffix, size it with `ftruncate`, map it with `mmap` (`MAP_SHARED`), initialize its fields, store a magic value with release semantics, and publish it with `rename`. Consumers poll for the file, verify its size, magic value, producer PID liveness (`kill(pid, 0)`), and inode/device identity (plus `cache_line_size` in the ring buffer), validate the requested count (and interactive mode where supported) before claiming `consumer_ready` via `compare_exchange_strong`, and signal an error flag on mismatch or sequence error so neither peer hangs.
 
-* **IPC:** Methods for separate processes to share data.
-* **Memory-Mapped Files (`mmap`):** The core mechanism for creating a shared memory region backed by a file.
-* **System Calls:** Expensive kernel requests (like `pthread_mutex_lock`) that we aim to eliminate.
-* **Concurrency & Race Conditions:** Understanding why naive `bool` flags fail.
-* **Mutexes (`pthread_mutex_t`):** The "safe but slow" OS-level solution using `PTHREAD_PROCESS_SHARED` to lock between processes.
-* **Condition Variables (`pthread_cond_t`):** The "doorbell" mechanism to efficiently wait for data without burning 100% CPU.
-* **Lock-Free Programming:** Using `std::atomic` to manage state without kernel locks.
-* **Memory Ordering:** The `std::memory_order_release` and `std::memory_order_acquire` handshake, which forms a "lock-free mutex" at the hardware level.
-* **SPSC Queue:** The "Single-Producer, Single-Consumer" design, which is the fastest queue model.
-* **Cache-Line "False Sharing":** A deep hardware-level performance bug where two cores fight over the same cache line.
-* **Cache-Line Padding (`alignas(128)`):** The fix for false sharing, which forces variables onto separate cache lines.
+- **Baseline (`baseline/`):** Uses `std::atomic<bool>` `req_ready` and `ack_ready` flags with `release`/`acquire` ordering and a `uint64_t` payload. Both processes poll with `std::this_thread::sleep_for`. Supports `--interactive`.
+- **Process-Shared Mutex (`Process-Shared Mutex/`):** Uses one `pthread_mutex_t` and two `pthread_cond_t` (`cond_req`, `cond_ack`) initialized with `PTHREAD_PROCESS_SHARED`. Both sides synchronize under the mutex and block in `pthread_cond_wait` rather than polling. Supports `--interactive`.
+- **Atomic Ping-Pong (`atomic/`):** Uses two directional `SPSC_Slot` channels (`ping_to_pong` and `pong_to_ping`), each holding a `Message` (`seq`, `timestamp`) and `std::atomic<bool> ready`, aligned to `CACHE_LINE_SIZE` (default `128`). Both processes busy-wait with `acquire` loads and clear or publish `ready` with `release` stores after accessing the message, avoiding syscalls inside the loop.
+- **SPSC Ring Buffer (`Atomic Full Ring Buffer/`):** Uses a fixed power-of-two array indexed by monotonic `head` (producer-owned) and `tail` (consumer-owned) atomics. The producer checks `head - tail` before writing and times until `tail` reaches the full message count. The consumer checks every value against its expected sequence index and sets `consumer_error` on a mismatch or count mismatch. Built both padded (`CACHE_LINE_SIZE=128`, applying `alignas(128)` to the control section, `head`, `tail`, and `buffer`) and unpadded (`CACHE_LINE_SIZE=0`).
 
----
+## Quick start
 
-## 📂 Project Structure
-
-This project is broken into four distinct "steps," each in its own folder. Each step builds upon the last.
-
-* **`/baseline/`**
-    * **Method:** A simple `bool` flag in shared memory (Step 1).
-    * **Test:** A "ping-pong" benchmark.
-    * **Problem:** This code is broken. It has critical race conditions (memory reordering) and is extremely slow, relying on `sleep()` to yield, which adds milliseconds of latency.
-
-* **`/Process-Shared Mutex/`**
-    * **Method:** A "safe but slow" implementation (Step 2) using a process-shared `pthread_mutex_t` and `pthread_cond_t`.
-    * **Test:** A "ping-pong" latency benchmark.
-    * **Pros:** 100% process-safe. The consumer waits efficiently (0% CPU) using `pthread_cond_wait`.
-    * **Cons:** Every operation (`lock`, `wait`, `signal`, `unlock`) is a system call, which is a major performance bottleneck.
-
-* **`/atomic/`**
-    * **Method:** A "fast latency" lock-free implementation (Step 3). Replaces the mutex/condition with a single `std::atomic<bool>` flag.
-    * **Test:** A "ping-pong" latency benchmark.
-    * **Pros:** **Zero system calls** in the main loop. Uses the `release/acquire` memory ordering handshake to ensure safety.
-    * **Cons:** It's a "blocking" single-slot queue. The producer cannot send a new message until the consumer has finished with the last one.
-
-* **`/Atomic Full Ring Buffer/`**
-    * **Method:** A "high throughput" lock-free SPSC ring buffer (Step 4).
-    * **Test:** A "streaming" benchmark measuring millions of messages per second.
-    * **Pros:** The "production-grade" solution. It's a non-blocking queue that allows the producer to "burst" thousands of messages.
-    * **Optimization:** Uses `alignas(128)` to pad the atomic `head` and `tail` variables onto separate cache lines, fixing the "false sharing" performance bug.
-
----
-
-## 🛠️ How to Build and Run
-
-A master `Makefile` is provided in the root directory to build all versions. The `-O3` optimization flag is essential for all performance-critical code.
+Commands from `Makefile` (compiled with `-O3 -g -Wall -Wextra -pthread`, plus `-lrt` on Linux):
 
 ```bash
-# To build all 4 versions of the project
-make all
-
-# To remove all compiled executables
-make clean
+make all                # build all binaries into build/
+make baseline           # build/baseline_producer, build/baseline_consumer
+make mutex              # build/mutex_producer, build/mutex_consumer
+make atomic_pingpong    # build/atomic_ping, build/atomic_pong
+make atomic_ringbuffer  # padded (CACHE_LINE_SIZE=128) and unpadded (CACHE_LINE_SIZE=0) ring binaries
+make test               # run tests/test_ipc.py (depends on all)
+make bench              # run scripts/bench.py (depends on all)
+make clean              # remove build/ and ./*_ipc_file*
 ```
 
-## 📊 Performance Results
+Override `CXX`, `PYTHON`, or `CACHE_LINE_SIZE` on the command line (for example, `make atomic_ringbuffer CACHE_LINE_SIZE=128`).
 
+## Tests
 
-Benchmark 1: Round-Trip Latency (Ping-Pong)
+`make test` runs `tests/test_ipc.py` using only the Python standard library. It covers all five binary pairs (`baseline`, `mutex`, `atomic`, `ring_padded`, `ring_unpadded`) across both start orders (`producer_first` and `consumer_first`), ring wraparound above `RING_SIZE` (`50000` messages), wrong-sized and same-sized stale IPC files (bad magic and dead producer PID), `--interactive` runs and mode mismatches for `baseline` and `mutex`, mismatched counts, invalid leading-whitespace negative arguments, and single-peer startup timeouts when the peer never arrives. Each check runs in a temporary directory and confirms exit codes, expected output, and IPC file cleanup.
 
-This test measures the time for a single message to go from "ping" to "pong" and back. Lower is better.
+## Benchmark
 
+Command: `make bench` (runs `scripts/bench.py`).
+Machine: Apple M4 Pro, 14 cores, Apple clang 21, macOS, 2026-12-27.
+Results are medians of 5 runs.
 
-Benchmarks were run on a **MacBook Pro (Apple M4, 14 Cores)**.
+| Benchmark | Round Trips | Median p50 RTT (ns) | Median p99 RTT (ns) |
+| :--- | ---: | ---: | ---: |
+| Baseline (sleep poll) | 200 | 1,538,084 | 3,341,084 |
+| Process-Shared Mutex | 10,000 | 7,208 | 9,292 |
+| Atomic Ping-Pong | 100,000 | 125 | 125 |
 
-### Benchmark 1: Round-Trip Latency (Ping-Pong)
+| Variant | Messages | Median Throughput (msgs/sec) | Median Throughput (M msgs/sec) |
+| :--- | ---: | ---: | ---: |
+| Ring Buffer (unpadded, CACHE_LINE_SIZE=0) | 10,000,000 | 28,737,893 | 28.74 |
+| Ring Buffer (padded, CACHE_LINE_SIZE=128) | 10,000,000 | 22,009,496 | 22.01 |
 
-This test measures the time for a single message to go from "ping" to "pong" and back. **Lower is better.**
+## How to read the numbers
 
-| IPC Method | Median RTT (p50) | Performance Improvement |
-| :--- | :--- | :--- |
-| 1. Naive (`bool` + `sleep`) | `~2,100,000 ns` (2.1 ms) | `1x` (Baseline) |
-| 2. Mutex (`pthread_mutex_t`) | `~15,000 ns` (15.0 µs) | `~140x faster` |
-| 3. Lock-Free (Single Slot) | `~700 ns` (0.7 µs) | **`~3,000x` faster** |
+- Baseline latency is dominated by its sleep interval, not by shared-memory access cost.
+- Process-Shared Mutex blocks in the kernel via `pthread_cond_wait` and wakes via `pthread_cond_signal`; its RTT sits in microseconds. Atomic Ping-Pong busy-waits in user space with no syscalls in the loop, so its RTT sits in nanoseconds at the cost of active CPU usage.
+- Ring buffer timing starts after the consumer handshake and stops only after the consumer has drained all messages (`tail` reaches `count`).
+- The old claim that cache-line padding makes the ring buffer 1.53x faster is not reproduced here. In 7 separate benchmark runs on this machine, the padded ring (`CACHE_LINE_SIZE=128`) was always slower (21.9 to 22.0 M msgs/s) than the unpadded one (`CACHE_LINE_SIZE=0`, 28.5 to 31.1 M msgs/s). No proven cause is claimed for this difference.
 
-**Latency Analysis:**
-The `pthread_mutex_t` version was slow because every round-trip required multiple system calls (microseconds). The lock-free version eliminated *all* system calls from the loop, replacing them with a nanosecond-level `release/acquire` hardware handshake.
+## Project layout
 
-### Benchmark 2: Streaming Throughput (Ring Buffer)
+```text
+Makefile                       Build, test, bench, and clean targets
+baseline/                      ipc_common.h, producer.cpp, consumer.cpp
+Process-Shared Mutex/          ipc_common.h, producer.cpp, consumer.cpp
+atomic/                        ipc_common.h, ping.cpp, pong.cpp
+Atomic Full Ring Buffer/       ipc_common_ring.h, producer_ring.cpp, consumer_ring.cpp
+tests/test_ipc.py              Integration tests (standard library only)
+scripts/bench.py               Median-of-5 benchmark runner
+LICENSE                        MIT License
+```
 
-This test measures how many messages per second can be streamed from producer to consumer using the SPSC ring buffer. **Higher is better.**
+## Known limits
 
-| Ring Buffer Version | Flags | Throughput (Millions of Msgs/sec) | Performance |
-| :--- | :--- | :--- | :--- |
-| **Unoptimized (False Sharing)** | `-O3` | **~17 Million msgs/sec** | `1.0x` (Baseline) |
-| **Optimized (Cache Padded)** | `-O3` | **~26 Million msgs/sec** | **`~1.53x` faster** |
+- Single-machine, single-producer/single-consumer only.
+- No CPU pinning on macOS, and the code sets no CPU affinity on any platform, so core placement varies across runs.
+- `atomic/` and `Atomic Full Ring Buffer/` busy-wait continuously while running.
+- IPC file paths are relative to the current working directory (`./baseline_ipc_file`, `./mutex_ipc_file`, `./atomic_ipc_file`, `./ring_ipc_file`). Both processes must share a working directory, and concurrent pairs of the same type cannot share one.
+- Normal exit unlinks the IPC file, but a killed or crashed producer can leave it on disk until overwritten or removed with `make clean`.
+- `scripts/bench.py` reports medians of 5 runs without warmup runs, dispersion, or confidence intervals.
+- Compilation requires lock-free `std::atomic<uint64_t>`, `std::atomic<int32_t>`, and `std::atomic<bool>`.
+- None of the four main send/receive loops have an overall timeout after startup (only the ring producer's drain wait and the mutex producer's `consumer_done` wait time out).
+
+## Earlier results (not reproduced)
+
+The previous version of this README reported the numbers below on a **MacBook Pro (Apple M4, 14 Cores)** (compiler version, date, and run count were not recorded). They are kept for context only and are not reproduced by the current code.
+
+| Benchmark | Earlier Result | Earlier Comparison |
+| :--- | ---: | :--- |
+| Naive (`bool` + `sleep`) | ~2,100,000 ns (2.1 ms) | 1x (baseline) |
+| Mutex (`pthread_mutex_t`) | ~15,000 ns (15.0 µs) | ~140x faster |
+| Lock-Free (Single Slot) | ~700 ns (0.7 µs) | ~3,000x faster |
+| Ring Buffer (unoptimized, `-O3`) | ~17 M msgs/sec | 1.0x (baseline) |
+| Ring Buffer (cache padded, `-O3`) | ~26 M msgs/sec | ~1.53x faster |
+
+Fixed since that version: a race in the atomic ping-pong handshake (now two separate directional slots cleared only after reading), startup races (atomic temp-file rename publication, magic sentinel, PID liveness and inode checks, and `consumer_ready` compare-exchange), and a `Makefile` that did not run.
+
+## Licence
+
+MIT License. See [LICENSE](LICENSE).
