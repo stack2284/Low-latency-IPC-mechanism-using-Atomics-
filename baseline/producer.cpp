@@ -56,6 +56,7 @@ int main(int argc, char* argv[]) {
     SharedData* shared_data = new (ptr) SharedData();
     shared_data->producer_pid.store(static_cast<int32_t>(getpid()), std::memory_order_relaxed);
     shared_data->consumer_ready.store(false, std::memory_order_relaxed);
+    shared_data->consumer_error.store(false, std::memory_order_relaxed);
     shared_data->done.store(false, std::memory_order_relaxed);
     shared_data->interactive = interactive;
     shared_data->target_count = count;
@@ -79,6 +80,14 @@ int main(int argc, char* argv[]) {
         std::cout << "Producer started (interactive). Waiting for consumer..." << std::endl;
         std::cout << "_____________________________________________________" << std::endl;
         while (!shared_data->consumer_ready.load(std::memory_order_acquire)) {
+            if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                std::cerr << "Producer aborting: consumer reported startup error" << std::endl;
+                unlink(MMAP_FILE_PATH);
+                shared_data->initialized.store(0, std::memory_order_release);
+                munmap(ptr, sizeof(SharedData));
+                close(fd);
+                return 1;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         std::cout << "Consumer connected. Press Enter to send a number (Ctrl-D to quit)." << std::endl;
@@ -87,6 +96,14 @@ int main(int argc, char* argv[]) {
         std::string line;
         while (std::getline(std::cin, line)) {
             while (shared_data->req_ready.load(std::memory_order_acquire)) {
+                if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                    std::cerr << "Producer aborting: consumer reported error" << std::endl;
+                    shared_data->done.store(true, std::memory_order_release);
+                    munmap(ptr, sizeof(SharedData));
+                    close(fd);
+                    unlink(MMAP_FILE_PATH);
+                    return 1;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             shared_data->number = ++sent;
@@ -95,6 +112,14 @@ int main(int argc, char* argv[]) {
         }
 
         while (shared_data->req_ready.load(std::memory_order_acquire)) {
+            if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                std::cerr << "Producer aborting: consumer reported error" << std::endl;
+                shared_data->done.store(true, std::memory_order_release);
+                munmap(ptr, sizeof(SharedData));
+                close(fd);
+                unlink(MMAP_FILE_PATH);
+                return 1;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         shared_data->done.store(true, std::memory_order_release);
@@ -107,11 +132,20 @@ int main(int argc, char* argv[]) {
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(STARTUP_TIMEOUT_MS);
     while (!shared_data->consumer_ready.load(std::memory_order_acquire)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::cerr << "Producer timed out waiting for consumer" << std::endl;
+        if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+            std::cerr << "Producer aborting: consumer reported startup error" << std::endl;
+            unlink(MMAP_FILE_PATH);
+            shared_data->initialized.store(0, std::memory_order_release);
             munmap(ptr, sizeof(SharedData));
             close(fd);
+            return 1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "Producer timed out waiting for consumer" << std::endl;
             unlink(MMAP_FILE_PATH);
+            shared_data->initialized.store(0, std::memory_order_release);
+            munmap(ptr, sizeof(SharedData));
+            close(fd);
             return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -126,6 +160,13 @@ int main(int argc, char* argv[]) {
         shared_data->req_ready.store(true, std::memory_order_release);
 
         while (!shared_data->ack_ready.load(std::memory_order_acquire)) {
+            if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                std::cerr << "Producer aborting: consumer reported error" << std::endl;
+                munmap(ptr, sizeof(SharedData));
+                close(fd);
+                unlink(MMAP_FILE_PATH);
+                return 1;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         auto t1 = std::chrono::steady_clock::now();

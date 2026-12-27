@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -54,12 +55,18 @@ struct CACHE_ALIGN SPSC_RingBuffer {
     CACHE_ALIGN Message buffer[RING_SIZE];
 };
 
+enum class AttachResult {
+    Ok,
+    WaitFailed,
+    CountMismatch,
+};
+
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "atomic<uint64_t> must be lock-free");
 static_assert(std::atomic<int32_t>::is_always_lock_free, "atomic<int32_t> must be lock-free");
 static_assert(std::atomic<bool>::is_always_lock_free, "atomic<bool> must be lock-free");
 
 inline bool parse_positive_uint64(const char* str, uint64_t& out) {
-    if (str == nullptr || str[0] == '\0' || str[0] == '-') {
+    if (str == nullptr || !std::isdigit(static_cast<unsigned char>(str[0]))) {
         return false;
     }
     errno = 0;
@@ -82,7 +89,14 @@ inline bool is_process_alive(int32_t pid) {
     return errno == EPERM;
 }
 
-inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, SPSC_RingBuffer*& out_ptr) {
+inline AttachResult wait_for_producer(
+    const char* path,
+    int timeout_ms,
+    bool has_count,
+    uint64_t expected_count,
+    int& out_fd,
+    SPSC_RingBuffer*& out_ptr,
+    uint64_t& out_producer_count) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
         int fd = open(path, O_RDWR);
@@ -103,12 +117,23 @@ inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, SPS
                         ring->cache_line_size == static_cast<uint64_t>(CACHE_LINE_SIZE) &&
                         is_process_alive(pid) &&
                         same_file) {
-                        bool expected = false;
-                        if (ring->consumer_ready.compare_exchange_strong(
-                                expected, true, std::memory_order_acq_rel)) {
-                            out_fd = fd;
-                            out_ptr = ring;
-                            return true;
+                        if (!ring->consumer_ready.load(std::memory_order_acquire)) {
+                            uint64_t prod_count = ring->target_count;
+                            if (has_count && prod_count != 0 && expected_count != prod_count) {
+                                out_producer_count = prod_count;
+                                ring->consumer_error.store(true, std::memory_order_release);
+                                munmap(ptr, sizeof(SPSC_RingBuffer));
+                                close(fd);
+                                return AttachResult::CountMismatch;
+                            }
+                            bool expected = false;
+                            if (ring->consumer_ready.compare_exchange_strong(
+                                    expected, true, std::memory_order_acq_rel)) {
+                                out_fd = fd;
+                                out_ptr = ring;
+                                out_producer_count = prod_count;
+                                return AttachResult::Ok;
+                            }
                         }
                     }
                     munmap(ptr, sizeof(SPSC_RingBuffer));
@@ -116,10 +141,10 @@ inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, SPS
             }
             close(fd);
         } else if (errno != ENOENT) {
-            return false;
+            return AttachResult::WaitFailed;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     errno = ETIMEDOUT;
-    return false;
+    return AttachResult::WaitFailed;
 }

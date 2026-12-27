@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -23,6 +24,7 @@ struct SharedData {
     std::atomic<int32_t> producer_pid;
     std::atomic<bool> consumer_ready;
     std::atomic<bool> consumer_done;
+    std::atomic<bool> consumer_error;
     bool interactive;
     uint64_t target_count;
 
@@ -32,7 +34,15 @@ struct SharedData {
     bool new_data;
     bool ack_ready;
     bool done;
+    bool producer_error;
     uint64_t number;
+};
+
+enum class AttachResult {
+    Ok,
+    WaitFailed,
+    ModeMismatch,
+    CountMismatch,
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "atomic<uint64_t> must be lock-free");
@@ -40,7 +50,7 @@ static_assert(std::atomic<int32_t>::is_always_lock_free, "atomic<int32_t> must b
 static_assert(std::atomic<bool>::is_always_lock_free, "atomic<bool> must be lock-free");
 
 inline bool parse_positive_uint64(const char* str, uint64_t& out) {
-    if (str == nullptr || str[0] == '\0' || str[0] == '-') {
+    if (str == nullptr || !std::isdigit(static_cast<unsigned char>(str[0]))) {
         return false;
     }
     errno = 0;
@@ -63,7 +73,16 @@ inline bool is_process_alive(int32_t pid) {
     return errno == EPERM;
 }
 
-inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, SharedData*& out_ptr) {
+inline AttachResult wait_for_producer(
+    const char* path,
+    int timeout_ms,
+    bool expected_interactive,
+    bool has_count,
+    uint64_t expected_count,
+    int& out_fd,
+    SharedData*& out_ptr,
+    bool& out_producer_interactive,
+    uint64_t& out_producer_count) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
         int fd = open(path, O_RDWR);
@@ -81,12 +100,35 @@ inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, Sha
                                       path_st.st_ino == st.st_ino &&
                                       path_st.st_dev == st.st_dev);
                     if (magic == MUTEX_MAGIC && is_process_alive(pid) && same_file) {
-                        bool expected = false;
-                        if (shared->consumer_ready.compare_exchange_strong(
-                                expected, true, std::memory_order_acq_rel)) {
-                            out_fd = fd;
-                            out_ptr = shared;
-                            return true;
+                        if (!shared->consumer_ready.load(std::memory_order_acquire)) {
+                            bool prod_interactive = shared->interactive;
+                            uint64_t prod_count = shared->target_count;
+                            if (expected_interactive != prod_interactive) {
+                                out_producer_interactive = prod_interactive;
+                                out_producer_count = prod_count;
+                                shared->consumer_error.store(true, std::memory_order_release);
+                                munmap(ptr, sizeof(SharedData));
+                                close(fd);
+                                return AttachResult::ModeMismatch;
+                            }
+                            if (!expected_interactive && has_count && prod_count != 0 &&
+                                expected_count != prod_count) {
+                                out_producer_interactive = prod_interactive;
+                                out_producer_count = prod_count;
+                                shared->consumer_error.store(true, std::memory_order_release);
+                                munmap(ptr, sizeof(SharedData));
+                                close(fd);
+                                return AttachResult::CountMismatch;
+                            }
+                            bool expected = false;
+                            if (shared->consumer_ready.compare_exchange_strong(
+                                    expected, true, std::memory_order_acq_rel)) {
+                                out_fd = fd;
+                                out_ptr = shared;
+                                out_producer_interactive = prod_interactive;
+                                out_producer_count = prod_count;
+                                return AttachResult::Ok;
+                            }
                         }
                     }
                     munmap(ptr, sizeof(SharedData));
@@ -94,10 +136,10 @@ inline bool wait_for_producer(const char* path, int timeout_ms, int& out_fd, Sha
             }
             close(fd);
         } else if (errno != ENOENT) {
-            return false;
+            return AttachResult::WaitFailed;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     errno = ETIMEDOUT;
-    return false;
+    return AttachResult::WaitFailed;
 }

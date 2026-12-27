@@ -54,6 +54,7 @@ int main(int argc, char* argv[]) {
     SharedMemory* shm = new (ptr) SharedMemory();
     shm->producer_pid.store(static_cast<int32_t>(getpid()), std::memory_order_relaxed);
     shm->consumer_ready.store(false, std::memory_order_relaxed);
+    shm->error.store(false, std::memory_order_relaxed);
     shm->target_count = count;
     shm->ping_to_pong.ready.store(false, std::memory_order_relaxed);
     shm->pong_to_ping.ready.store(false, std::memory_order_relaxed);
@@ -70,11 +71,20 @@ int main(int argc, char* argv[]) {
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(STARTUP_TIMEOUT_MS);
     while (!shm->consumer_ready.load(std::memory_order_acquire)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::cerr << "Ping timed out waiting for pong" << std::endl;
+        if (shm->error.load(std::memory_order_acquire)) {
+            std::cerr << "Ping aborting: pong reported startup error" << std::endl;
+            unlink(MMAP_FILE_PATH);
+            shm->initialized.store(0, std::memory_order_release);
             munmap(ptr, sizeof(SharedMemory));
             close(fd);
+            return 1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "Ping timed out waiting for pong" << std::endl;
             unlink(MMAP_FILE_PATH);
+            shm->initialized.store(0, std::memory_order_release);
+            munmap(ptr, sizeof(SharedMemory));
+            close(fd);
             return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -86,7 +96,13 @@ int main(int argc, char* argv[]) {
     for (uint64_t i = 0; i < count; ++i) {
         // Wait until outgoing slot is cleared by pong (acquire) before writing
         while (shm->ping_to_pong.ready.load(std::memory_order_acquire)) {
-            // Busy-wait
+            if (shm->error.load(std::memory_order_acquire)) {
+                std::cerr << "Ping aborting: pong reported error" << std::endl;
+                munmap(ptr, sizeof(SharedMemory));
+                close(fd);
+                unlink(MMAP_FILE_PATH);
+                return 1;
+            }
         }
         uint64_t time_start = now_ns();
         shm->ping_to_pong.msg.seq = i;
@@ -95,7 +111,13 @@ int main(int argc, char* argv[]) {
 
         // Wait until pong publishes the reply (acquire)
         while (!shm->pong_to_ping.ready.load(std::memory_order_acquire)) {
-            // Busy-wait
+            if (shm->error.load(std::memory_order_acquire)) {
+                std::cerr << "Ping aborting: pong reported error" << std::endl;
+                munmap(ptr, sizeof(SharedMemory));
+                close(fd);
+                unlink(MMAP_FILE_PATH);
+                return 1;
+            }
         }
         Message reply = shm->pong_to_ping.msg;
         // Clear incoming ready with release only after reading the message
@@ -105,6 +127,7 @@ int main(int argc, char* argv[]) {
         if (reply.seq != i) {
             std::cerr << "Ping sequence mismatch: expected " << i << ", got " << reply.seq
                       << std::endl;
+            shm->error.store(true, std::memory_order_release);
             munmap(ptr, sizeof(SharedMemory));
             close(fd);
             unlink(MMAP_FILE_PATH);

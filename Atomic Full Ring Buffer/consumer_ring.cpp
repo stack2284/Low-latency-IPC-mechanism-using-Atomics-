@@ -21,21 +21,27 @@ int main(int argc, char* argv[]) {
 
     int fd = -1;
     SPSC_RingBuffer* ring = nullptr;
-    if (!wait_for_producer(MMAP_FILE_PATH, STARTUP_TIMEOUT_MS, fd, ring)) {
+    uint64_t producer_count = 0;
+    AttachResult attach = wait_for_producer(
+        MMAP_FILE_PATH,
+        STARTUP_TIMEOUT_MS,
+        has_count,
+        arg_count,
+        fd,
+        ring,
+        producer_count);
+    if (attach == AttachResult::CountMismatch) {
+        std::cerr << "Count mismatch: consumer expected " << arg_count
+                  << ", producer configured " << producer_count << std::endl;
+        return 1;
+    }
+    if (attach != AttachResult::Ok) {
         std::cerr << "Ring consumer failed waiting for producer (" << MMAP_FILE_PATH
                   << "): " << std::strerror(errno) << std::endl;
         return 1;
     }
 
-    uint64_t count = has_count ? arg_count : ring->target_count;
-    if (has_count && ring->target_count != 0 && arg_count != ring->target_count) {
-        std::cerr << "Count mismatch: consumer expected " << arg_count
-                  << ", producer configured " << ring->target_count << std::endl;
-        ring->consumer_error.store(true, std::memory_order_release);
-        munmap(ring, sizeof(SPSC_RingBuffer));
-        close(fd);
-        return 1;
-    }
+    uint64_t count = has_count ? arg_count : producer_count;
 
     uint64_t next_to_read = 0;
     while (next_to_read < count) {

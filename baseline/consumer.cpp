@@ -28,13 +28,38 @@ int main(int argc, char* argv[]) {
 
     int fd = -1;
     SharedData* shared_data = nullptr;
-    if (!wait_for_producer(MMAP_FILE_PATH, STARTUP_TIMEOUT_MS, fd, shared_data)) {
+    bool producer_interactive = false;
+    uint64_t producer_count = 0;
+    AttachResult attach = wait_for_producer(
+        MMAP_FILE_PATH,
+        STARTUP_TIMEOUT_MS,
+        arg_interactive,
+        has_count,
+        arg_count,
+        fd,
+        shared_data,
+        producer_interactive,
+        producer_count);
+    if (attach == AttachResult::ModeMismatch) {
+        std::cerr << "Mode mismatch: consumer requested "
+                  << (arg_interactive ? "interactive" : "benchmark")
+                  << " mode, producer configured "
+                  << (producer_interactive ? "interactive" : "benchmark")
+                  << " mode" << std::endl;
+        return 1;
+    }
+    if (attach == AttachResult::CountMismatch) {
+        std::cerr << "Count mismatch: consumer expected " << arg_count
+                  << ", producer configured " << producer_count << std::endl;
+        return 1;
+    }
+    if (attach != AttachResult::Ok) {
         std::cerr << "Consumer failed waiting for producer (" << MMAP_FILE_PATH
                   << "): " << std::strerror(errno) << std::endl;
         return 1;
     }
 
-    bool interactive = arg_interactive || shared_data->interactive;
+    bool interactive = arg_interactive;
     if (interactive) {
         std::cout << "Consumer started (interactive). Waiting for data..." << std::endl;
         uint64_t received = 0;
@@ -56,14 +81,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    uint64_t count = has_count ? arg_count : shared_data->target_count;
-    if (has_count && shared_data->target_count != 0 && arg_count != shared_data->target_count) {
-        std::cerr << "Count mismatch: consumer expected " << arg_count
-                  << ", producer configured " << shared_data->target_count << std::endl;
-        munmap(shared_data, sizeof(SharedData));
-        close(fd);
-        return 1;
-    }
+    uint64_t count = has_count ? arg_count : producer_count;
 
     for (uint64_t i = 1; i <= count; ++i) {
         while (!shared_data->req_ready.load(std::memory_order_acquire)) {
@@ -73,6 +91,7 @@ int main(int argc, char* argv[]) {
         shared_data->req_ready.store(false, std::memory_order_release);
         if (num != i) {
             std::cerr << "Sequence mismatch: expected " << i << ", got " << num << std::endl;
+            shared_data->consumer_error.store(true, std::memory_order_release);
             munmap(shared_data, sizeof(SharedData));
             close(fd);
             return 1;

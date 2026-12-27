@@ -62,11 +62,20 @@ int main(int argc, char* argv[]) {
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(STARTUP_TIMEOUT_MS);
     while (!ring->consumer_ready.load(std::memory_order_acquire)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            std::cerr << "Ring producer timed out waiting for consumer" << std::endl;
+        if (ring->consumer_error.load(std::memory_order_acquire)) {
+            std::cerr << "Ring producer aborting: consumer reported startup error" << std::endl;
+            unlink(MMAP_FILE_PATH);
+            ring->initialized.store(0, std::memory_order_release);
             munmap(ptr, sizeof(SPSC_RingBuffer));
             close(fd);
+            return 1;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "Ring producer timed out waiting for consumer" << std::endl;
             unlink(MMAP_FILE_PATH);
+            ring->initialized.store(0, std::memory_order_release);
+            munmap(ptr, sizeof(SPSC_RingBuffer));
+            close(fd);
             return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

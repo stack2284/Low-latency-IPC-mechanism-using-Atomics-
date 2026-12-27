@@ -90,6 +90,27 @@ bool wait_consumer_done(SharedData* shared_data, int timeout_ms) {
     return true;
 }
 
+void abort_before_loop(SharedData* shared_data, int fd) {
+    unlink(MMAP_FILE_PATH);
+    shared_data->initialized.store(0, std::memory_order_release);
+    bool expected = false;
+    if (shared_data->consumer_ready.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        destroy_sync_primitives(shared_data);
+    } else {
+        if (check_pthread(pthread_mutex_lock(&shared_data->mutex), "pthread_mutex_lock")) {
+            shared_data->producer_error = true;
+            check_pthread(pthread_cond_signal(&shared_data->cond_req), "pthread_cond_signal");
+            check_pthread(pthread_mutex_unlock(&shared_data->mutex), "pthread_mutex_unlock");
+        }
+        if (wait_consumer_done(shared_data, 2000)) {
+            destroy_sync_primitives(shared_data);
+        }
+    }
+    munmap(shared_data, sizeof(SharedData));
+    close(fd);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -146,11 +167,13 @@ int main(int argc, char* argv[]) {
     shared_data->producer_pid.store(static_cast<int32_t>(getpid()), std::memory_order_relaxed);
     shared_data->consumer_ready.store(false, std::memory_order_relaxed);
     shared_data->consumer_done.store(false, std::memory_order_relaxed);
+    shared_data->consumer_error.store(false, std::memory_order_relaxed);
     shared_data->interactive = interactive;
     shared_data->target_count = count;
     shared_data->new_data = false;
     shared_data->ack_ready = false;
     shared_data->done = false;
+    shared_data->producer_error = false;
     shared_data->number = 0;
     // Write magic last with release semantics before publishing the file
     shared_data->initialized.store(MUTEX_MAGIC, std::memory_order_release);
@@ -171,6 +194,11 @@ int main(int argc, char* argv[]) {
         std::cout << "Producer started (interactive). Waiting for consumer..." << std::endl;
         std::cout << "_____________________________________________________" << std::endl;
         while (!shared_data->consumer_ready.load(std::memory_order_acquire)) {
+            if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                std::cerr << "Producer aborting: consumer reported startup error" << std::endl;
+                abort_before_loop(shared_data, fd);
+                return 1;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         std::cout << "Consumer connected. Press Enter to send (Ctrl-D to quit)." << std::endl;
@@ -181,7 +209,8 @@ int main(int argc, char* argv[]) {
                 exit_code = 1;
                 break;
             }
-            while (shared_data->new_data) {
+            while (shared_data->new_data &&
+                   !shared_data->consumer_error.load(std::memory_order_acquire)) {
                 if (!check_pthread(pthread_cond_wait(&shared_data->cond_ack, &shared_data->mutex),
                                    "pthread_cond_wait")) {
                     pthread_mutex_unlock(&shared_data->mutex);
@@ -190,6 +219,12 @@ int main(int argc, char* argv[]) {
                 }
             }
             if (exit_code != 0) {
+                break;
+            }
+            if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+                pthread_mutex_unlock(&shared_data->mutex);
+                std::cerr << "Producer aborting: consumer reported error" << std::endl;
+                exit_code = 1;
                 break;
             }
             shared_data->number++;
@@ -206,9 +241,17 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (exit_code == 0 &&
-            check_pthread(pthread_mutex_lock(&shared_data->mutex), "pthread_mutex_lock")) {
-            shared_data->done = true;
+        if (exit_code == 0 && shared_data->consumer_error.load(std::memory_order_acquire)) {
+            std::cerr << "Producer aborting: consumer reported error" << std::endl;
+            exit_code = 1;
+        }
+
+        if (check_pthread(pthread_mutex_lock(&shared_data->mutex), "pthread_mutex_lock")) {
+            if (exit_code == 0) {
+                shared_data->done = true;
+            } else {
+                shared_data->producer_error = true;
+            }
             check_pthread(pthread_cond_signal(&shared_data->cond_req), "pthread_cond_signal");
             check_pthread(pthread_mutex_unlock(&shared_data->mutex), "pthread_mutex_unlock");
         }
@@ -224,12 +267,14 @@ int main(int argc, char* argv[]) {
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(STARTUP_TIMEOUT_MS);
     while (!shared_data->consumer_ready.load(std::memory_order_acquire)) {
+        if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+            std::cerr << "Producer aborting: consumer reported startup error" << std::endl;
+            abort_before_loop(shared_data, fd);
+            return 1;
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
             std::cerr << "Producer timed out waiting for consumer" << std::endl;
-            destroy_sync_primitives(shared_data);
-            munmap(ptr, sizeof(SharedData));
-            close(fd);
-            unlink(MMAP_FILE_PATH);
+            abort_before_loop(shared_data, fd);
             return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -245,6 +290,12 @@ int main(int argc, char* argv[]) {
             exit_code = 1;
             break;
         }
+        if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+            pthread_mutex_unlock(&shared_data->mutex);
+            std::cerr << "Producer aborting: consumer reported error" << std::endl;
+            exit_code = 1;
+            break;
+        }
         shared_data->number = i;
         shared_data->new_data = true;
         if (!check_pthread(pthread_cond_signal(&shared_data->cond_req), "pthread_cond_signal")) {
@@ -252,7 +303,8 @@ int main(int argc, char* argv[]) {
             exit_code = 1;
             break;
         }
-        while (!shared_data->ack_ready) {
+        while (!shared_data->ack_ready &&
+               !shared_data->consumer_error.load(std::memory_order_acquire)) {
             if (!check_pthread(pthread_cond_wait(&shared_data->cond_ack, &shared_data->mutex),
                                "pthread_cond_wait")) {
                 pthread_mutex_unlock(&shared_data->mutex);
@@ -261,6 +313,12 @@ int main(int argc, char* argv[]) {
             }
         }
         if (exit_code != 0) {
+            break;
+        }
+        if (shared_data->consumer_error.load(std::memory_order_acquire)) {
+            pthread_mutex_unlock(&shared_data->mutex);
+            std::cerr << "Producer aborting: consumer reported error" << std::endl;
+            exit_code = 1;
             break;
         }
         shared_data->ack_ready = false;
@@ -272,6 +330,14 @@ int main(int argc, char* argv[]) {
         auto t1 = std::chrono::steady_clock::now();
         int64_t rtt_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
         latencies.push_back(rtt_ns);
+    }
+
+    if (exit_code != 0 && !shared_data->consumer_error.load(std::memory_order_acquire)) {
+        if (check_pthread(pthread_mutex_lock(&shared_data->mutex), "pthread_mutex_lock")) {
+            shared_data->producer_error = true;
+            check_pthread(pthread_cond_signal(&shared_data->cond_req), "pthread_cond_signal");
+            check_pthread(pthread_mutex_unlock(&shared_data->mutex), "pthread_mutex_unlock");
+        }
     }
 
     if (exit_code == 0) {
