@@ -42,21 +42,21 @@ Results are medians of 5 runs.
 
 | Benchmark | Round Trips | Median p50 RTT (ns) | Median p99 RTT (ns) |
 | :--- | ---: | ---: | ---: |
-| Baseline (sleep poll) | 200 | 1,266,250 | 2,543,792 |
-| Process-Shared Mutex | 10,000 | 7,167 | 11,834 |
-| Atomic Ping-Pong | 100,000 | 125 | 167 |
+| Baseline (sleep poll) | 200 | 1,538,084 | 3,341,084 |
+| Process-Shared Mutex | 10,000 | 7,208 | 9,292 |
+| Atomic Ping-Pong | 100,000 | 125 | 125 |
 
 | Variant | Messages | Median Throughput (msgs/sec) | Median Throughput (M msgs/sec) |
 | :--- | ---: | ---: | ---: |
-| Ring Buffer (unpadded, CACHE_LINE_SIZE=0) | 10,000,000 | 31,128,744 | 31.13 |
-| Ring Buffer (padded, CACHE_LINE_SIZE=128) | 10,000,000 | 21,939,997 | 21.94 |
+| Ring Buffer (unpadded, CACHE_LINE_SIZE=0) | 10,000,000 | 28,737,893 | 28.74 |
+| Ring Buffer (padded, CACHE_LINE_SIZE=128) | 10,000,000 | 22,009,496 | 22.01 |
 
 ## How to read the numbers
 
 - Baseline latency is dominated by its sleep interval, not by shared-memory access cost.
 - Process-Shared Mutex blocks in the kernel via `pthread_cond_wait` and wakes via `pthread_cond_signal`; its RTT sits in microseconds. Atomic Ping-Pong busy-waits in user space with no syscalls in the loop, so its RTT sits in nanoseconds at the cost of active CPU usage.
 - Ring buffer timing starts after the consumer handshake and stops only after the consumer has drained all messages (`tail` reaches `count`).
-- The old claim that cache-line padding makes the ring buffer 1.53x faster is not reproduced here. In 4 separate benchmark runs on this machine, the padded ring (`CACHE_LINE_SIZE=128`) was always slower (21.9 to 22.0 M msgs/s) than the unpadded one (`CACHE_LINE_SIZE=0`, 28.9 to 31.1 M msgs/s). No proven cause is claimed for this difference.
+- The old claim that cache-line padding makes the ring buffer 1.53x faster is not reproduced here. In 7 separate benchmark runs on this machine, the padded ring (`CACHE_LINE_SIZE=128`) was always slower (21.9 to 22.0 M msgs/s) than the unpadded one (`CACHE_LINE_SIZE=0`, 28.5 to 31.1 M msgs/s). No proven cause is claimed for this difference.
 
 ## Project layout
 
